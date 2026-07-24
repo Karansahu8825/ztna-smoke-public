@@ -63,6 +63,10 @@ if [ "${COUNT:-0}" -lt 1 ]; then
 fi
 echo "    $COUNT applications"
 
+# Show per-app policy-relevant fields so scope vs policy denials are diagnosable.
+echo "==> Catalogue (requiredScope tells us if a deny is scope_missing):"
+echo "$APPS" | jq -r '.[] | "    \(.name // .host)\treqScope=\(.requiredScope // "-")\tactive=\(.isActive)\thealthy=\(.isHealthy)"'
+
 # TSV of every app: name  protocol  host  port  virtualIp
 TSV="$(echo "$APPS" | jq -r '.[] | [(.name // .host), (.protocol // "HTTPS"), .host, (.port // 443), (.virtualIp // "")] | @tsv')"
 
