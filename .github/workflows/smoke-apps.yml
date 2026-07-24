@@ -1,0 +1,71 @@
+name: smoke-apps
+
+# Brings up the headless ZTNA tunnel on a GitHub-hosted runner using a
+# PREBUILT binary (bin/ztna-client — no source in this repo), then walks every
+# application registered in the control plane and reports pass/fail for each.
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   ZTNA_CP_URL     e.g. https://cp.qclair.com:4000
+#   ZTNA_ORG_ID     organisation UUID
+#   ZTNA_SA_TOKEN   nhi_ service-account token (must be authorised for the apps)
+#   SSH_KEY         contents of key.pem (private key for the target VMs)
+#   MONGO_URI       mongodb://admin:Admin%40123@mongodb.internal.qclair.com/
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make client binary executable
+        run: chmod +x ./bin/ztna-client && ./bin/ztna-client --version
+
+      - name: Install probe tools (mongosh)
+        run: sudo npm install -g mongosh >/dev/null && mongosh --version
+
+      - name: Stage SSH key
+        run: |
+          printf '%s\n' "${{ secrets.SSH_KEY }}" > "$RUNNER_TEMP/ssh_key"
+          chmod 600 "$RUNNER_TEMP/ssh_key"
+
+      - name: Bring up tunnel + wait for "tunnel active"
+        env:
+          ZTNA_CP_URL:   ${{ secrets.ZTNA_CP_URL }}
+          ZTNA_ORG_ID:   ${{ secrets.ZTNA_ORG_ID }}
+          ZTNA_SA_TOKEN: ${{ secrets.ZTNA_SA_TOKEN }}
+        run: |
+          sudo -E ./bin/ztna-client \
+            --tofu \
+            --allowed-ips="10.8.0.1/32,10.99.0.0/16" \
+            --log-level=info > "$RUNNER_TEMP/ztna.log" 2>&1 &
+          echo $! | sudo tee /tmp/ztna.pid >/dev/null
+          echo "waiting for tunnel..."
+          for i in $(seq 1 60); do
+            if grep -q '"msg":"tunnel active"' "$RUNNER_TEMP/ztna.log"; then
+              echo "tunnel is up"; ip -br link show ztna0; exit 0
+            fi
+            if ! sudo kill -0 "$(cat /tmp/ztna.pid)" 2>/dev/null; then
+              echo "::error::client exited during bring-up"; cat "$RUNNER_TEMP/ztna.log"; exit 1
+            fi
+            sleep 2
+          done
+          echo "::error::tunnel did not come up within ~2 min"; cat "$RUNNER_TEMP/ztna.log"; exit 1
+
+      - name: Smoke-test all applications
+        env:
+          ZTNA_CP_URL:   ${{ secrets.ZTNA_CP_URL }}
+          ZTNA_SA_TOKEN: ${{ secrets.ZTNA_SA_TOKEN }}
+          SSH_USER:      ubuntu
+          SSH_KEY_PATH:  ${{ runner.temp }}/ssh_key
+          MONGO_URI:     ${{ secrets.MONGO_URI }}
+        run: bash scripts/smoke-apps.sh
+
+      - name: Tunnel logs + teardown
+        if: always()
+        run: |
+          sudo kill -TERM "$(cat /tmp/ztna.pid)" 2>/dev/null || true
+          sleep 3
+          echo "=== ztna-client log ==="
+          cat "$RUNNER_TEMP/ztna.log" || true
